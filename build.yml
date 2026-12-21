@@ -1,0 +1,73 @@
+name: 自动打包（安卓 APK + macOS App）
+
+# 用法：
+# 1. 把整个文件夹上传到一个 GitHub 仓库（网页端 Add file → Upload files 也可以）；
+# 2. 打开仓库的 Actions 页面 → 左侧 “自动打包（安卓 APK + macOS App）” → 右侧 “Run workflow”；
+# 3. 等几分钟跑完后，在本页最下方 Artifacts 下载：
+#    - PhoneMic-Android-APK  →  解压得到 app-debug.apk，传到手机安装即可
+#    - PhoneMic-macOS-App    →  解压得到 PhoneMicMac.app，拖到 Mac 的“应用程序”里，首次右键 → 打开
+# Windows 端不需要这里打包：1_Windows端/PhoneMic.exe 已可直接运行。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  android:
+    name: 安卓 APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 准备 Android SDK 34
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" >/dev/null 2>&1 || true
+
+      - name: 准备 Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: 编译 Debug APK
+        run: gradle -p "2_Android手机端" assembleDebug --no-daemon
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoneMic-Android-APK
+          path: 2_Android手机端/app/build/outputs/apk/debug/app-debug.apk
+
+  macos:
+    name: macOS App
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 编译 macOS 应用
+        run: |
+          xcodebuild -project "3_macOS端/PhoneMicMac.xcodeproj" \
+            -target PhoneMicMac -configuration Release -sdk macosx \
+            SYMROOT="$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: 本机临时签名（ad-hoc，方便直接打开）
+        run: codesign --force --deep --sign - "build/Release/PhoneMicMac.app"
+
+      - name: 压缩 App
+        run: ditto -c -k --keepParent "build/Release/PhoneMicMac.app" "PhoneMic-macOS.zip"
+
+      - name: 上传 macOS App
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhoneMic-macOS-App
+          path: PhoneMic-macOS.zip

@@ -120,6 +120,7 @@ final class UdpDiscovery {
                 continue
             }
             let payload = "PhoneMic|mac|\(PeerDiscovery.myServiceName)|\(PhoneMicProtocol.port)"
+            let payloadLength = payload.utf8.count
             for target in broadcastTargets() {
                 var addr = sockaddr_in()
                 addr.sin_family = sa_family_t(AF_INET)
@@ -130,7 +131,7 @@ final class UdpDiscovery {
                     _ = withUnsafePointer(to: &addr) { ptr in
                         ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                             _ = payload.withCString { body in
-                                sendto(sock, body, payload.utf8.count, 0, sa,
+                                sendto(sock, body, payloadLength, 0, sa,
                                        socklen_t(MemoryLayout<sockaddr_in>.size))
                             }
                         }
@@ -193,10 +194,11 @@ final class UdpDiscovery {
             var buf = [UInt8](repeating: 0, count: 1024)
             var from = sockaddr_in()
             var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let bufferLength = buf.count
             let n = withUnsafeMutablePointer(to: &from) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                     buf.withUnsafeMutableBytes { raw in
-                        recvfrom(s, raw.baseAddress, buf.count, 0, sa, &fromLen)
+                        recvfrom(s, raw.baseAddress, bufferLength, 0, sa, &fromLen)
                     }
                 }
             }

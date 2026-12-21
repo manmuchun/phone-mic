@@ -28,6 +28,8 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import java.io.BufferedInputStream
 import java.io.InputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -56,6 +58,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val PORT = 50007
+        private const val DISCOVERY_PORT = 50008   // UDP 广播发现端口（不依赖 NSD/mDNS）
         private const val SERVICE_TYPE = "_phonemic._tcp."
         private const val PHONE_PREFIX = "PhoneMic-"
         private const val MAC_PREFIX = "Mac-"
@@ -106,6 +109,12 @@ class MainActivity : Activity() {
     private val seenServices = HashSet<String>()
     private var resolving = false
 
+    // UDP 广播发现
+    private val udpRunning = AtomicBoolean(false)
+    private var udpRecvSocket: DatagramSocket? = null
+    private var udpSendSocket: DatagramSocket? = null
+    private val udpPeers = LinkedHashMap<String, PcPeer>()
+
     // 连接
     private val running = AtomicBoolean(false)
     @Volatile
@@ -136,6 +145,7 @@ class MainActivity : Activity() {
         running.set(true)
         registerService()
         startDiscovery()
+        startUdpDiscovery()
         thread(name = "phonemic-server") { serverLoop() }
         updateHomeList()
     }
@@ -153,6 +163,17 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         running.set(false)
+        udpRunning.set(false)
+        try {
+            udpRecvSocket?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            udpSendSocket?.close()
+        } catch (_: Exception) {
+        }
+        udpRecvSocket = null
+        udpSendSocket = null
         main.removeCallbacks(levelTicker)
         holding.set(false)
         disconnectCurrent(showHint = false)
@@ -475,16 +496,112 @@ class MainActivity : Activity() {
 
     // MARK: - 设备图标列表
 
+    /** 合并 mDNS(NSD) 与 UDP 广播发现到的电脑，按 IP:端口 去重。 */
+    private fun allPeers(): List<PcPeer> {
+        val seen = HashSet<String>()
+        val out = ArrayList<PcPeer>()
+        for (p in peers.values + udpPeers.values) {
+            val key = (p.host.hostAddress ?: "") + ":" + p.port
+            if (seen.add(key)) out.add(p)
+        }
+        return out.sortedBy { it.displayName }
+    }
+
     private fun updateHomeList() {
         devicesContainer.removeAllViews()
-        if (peers.isEmpty()) {
+        val list = allPeers()
+        if (list.isEmpty()) {
             searchStatus.text = "正在搜索同一 Wi‑Fi 下的电脑…"
             devicesContainer.addView(makeEmptyCard())
             return
         }
-        searchStatus.text = "发现 ${peers.size} 台电脑"
-        for (peer in peers.values.sortedBy { it.displayName }) {
+        searchStatus.text = "发现 ${list.size} 台电脑"
+        for (peer in list) {
             devicesContainer.addView(makeDeviceTile(peer))
+        }
+    }
+
+    /**
+     * UDP 广播发现（端口 50008）：解决“手机能看到电脑、电脑看不到手机”。
+     * 手机每 2 秒广播自己的信标；同时监听电脑的信标，收到即显示到首页。
+     */
+    private fun startUdpDiscovery() {
+        if (!udpRunning.compareAndSet(false, true)) return
+        thread(name = "phonemic-udp-recv") {
+            var sock: DatagramSocket? = null
+            try {
+                sock = DatagramSocket(DISCOVERY_PORT)
+                sock.broadcast = true
+                udpRecvSocket = sock
+                val buf = ByteArray(1024)
+                while (udpRunning.get()) {
+                    val packet = DatagramPacket(buf, buf.size)
+                    sock.receive(packet)
+                    val text = String(packet.data.copyOfRange(0, packet.length), Charsets.UTF_8)
+                    val parts = text.split("|")
+                    if (parts.size < 4 || parts[0] != "PhoneMic") continue
+                    val role = parts[1]
+                    if (role != "win" && role != "mac") continue
+                    val rawName = parts[2]
+                    val port = parts[3].toIntOrNull() ?: PORT
+                    val host = packet.address ?: continue
+                    var display = rawName
+                    if (display.startsWith(MAC_PREFIX)) display = display.removePrefix(MAC_PREFIX)
+                    else if (display.startsWith(WIN_PREFIX)) display = display.removePrefix(WIN_PREFIX)
+                    if (display.isBlank()) display = host.hostAddress ?: "电脑"
+                    val key = "udp:${host.hostAddress}:$port"
+                    main.post {
+                        udpPeers[key] = PcPeer(key, display, host, port)
+                        updateHomeList()
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    sock?.close()
+                } catch (_: Exception) {
+                }
+                udpRecvSocket = null
+            }
+        }
+        thread(name = "phonemic-udp-send") {
+            var sock: DatagramSocket? = null
+            try {
+                sock = DatagramSocket()
+                sock.broadcast = true
+                udpSendSocket = sock
+                val global = InetAddress.getByName("255.255.255.255")
+                while (udpRunning.get()) {
+                    val payload = "PhoneMic|phone|$myServiceName|$PORT".toByteArray(Charsets.UTF_8)
+                    try {
+                        sock.send(DatagramPacket(payload, payload.size, global, DISCOVERY_PORT))
+                        for (ip in localIpAddresses()) {
+                            val parts = ip.split(".")
+                            if (parts.size == 4) {
+                                val broadcast = parts[0] + "." + parts[1] + "." + parts[2] + ".255"
+                                try {
+                                    sock.send(
+                                        DatagramPacket(
+                                            payload, payload.size,
+                                            InetAddress.getByName(broadcast), DISCOVERY_PORT
+                                        )
+                                    )
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                    Thread.sleep(2000)
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    sock?.close()
+                } catch (_: Exception) {
+                }
+                udpSendSocket = null
+            }
         }
     }
 
@@ -803,6 +920,7 @@ class MainActivity : Activity() {
                 val s = ss.accept()
                 main.post {
                     // 电脑点了本机图标：同样先确保麦克风权限，再握手进入说话界面
+                    homeHint.text = "电脑已接入，正在握手…"
                     pendingSocket = s
                     ensureMicPermission {
                         pendingSocket = null
@@ -829,7 +947,10 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
                 main.post {
                     showHome()
-                    homeHint.text = "连接失败：${e.message ?: "请确认电脑端 PhoneMic 已打开，且在同一个 Wi‑Fi"}"
+                    homeHint.text = "连接 ${peer.host.hostAddress}:${peer.port} 失败：${e.message ?: e.javaClass.simpleName}\n" +
+                        "① 确认电脑端 PhoneMic 已打开并在前台，且填的是电脑端顶栏显示的局域网 IP（不要填 VPN / 虚拟网卡地址）；\n" +
+                        "② 手机与电脑需网络互通：同一 Wi‑Fi，或电脑连接手机热点 / USB 或蓝牙网络共享；\n" +
+                        "③ 电脑端 Windows 防火墙需放行 TCP 50007（在电脑端“虚拟麦克风”页可一键放行）。"
                 }
             }
         }
@@ -859,6 +980,7 @@ class MainActivity : Activity() {
 
         // 先发 HELLO（自己是谁），再读对方的 HELLO 行
         var remote = fallbackName
+        var errText: String? = null
         try {
             val out = s.getOutputStream()
             synchronized(s) {
@@ -885,15 +1007,17 @@ class MainActivity : Activity() {
                 val n = input.read(buf)
                 if (n < 0) break
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            errText = "握手/通信异常：${e.message ?: e.javaClass.simpleName}"
         }
 
         if (socket === s) {
             socket = null
             holding.set(false)
+            val message = errText
             main.post {
                 showHome()
-                homeHint.text = "已断开连接。点一下电脑图标可重新连接"
+                homeHint.text = message ?: "已断开连接。点一下电脑图标可重新连接"
             }
         }
     }

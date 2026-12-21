@@ -348,7 +348,7 @@ struct HomeView: View {
                             Text("正在搜索附近的手机…")
                                 .font(.system(size: 18, weight: .bold, design: .rounded))
                                 .foregroundStyle(Theme.ink)
-                            Text("请在手机上打开 PhoneMic（手机端首页会显示本机 IP）")
+                            Text("手机端保持前台；同一 Wi‑Fi 会自动出现，也可用“+ 手动连接手机”填手机 IP")
                                 .font(.system(size: 12, design: .rounded))
                                 .foregroundStyle(Theme.sub)
                             Text("不在同一网络？用数据线或网络共享，再点“+ 手动连接手机”")
@@ -463,9 +463,9 @@ struct SettingsView: View {
     private var hasBlackHole: Bool { AudioDestination.blackHoleDeviceID() != nil }
 
     private let connectionTips: [(String, String)] = [
-        ("同一 Wi‑Fi", "自动发现，点设备卡片即可连接"),
-        ("USB 数据线", "用“手动连接手机”输入电脑端显示的 IP，或让手机端手动连接电脑 IP"),
-        ("USB / 蓝牙网络共享", "手机开网络共享后，用“手动连接手机”输入手机显示的 IP（端口 50007）"),
+        ("同一 Wi‑Fi", "mDNS + UDP 广播双发现，点设备卡片即可连接；首次请允许“本地网络”"),
+        ("USB 数据线", "装 Android Platform Tools(adb) 后自动识别；或改用手机“USB 网络共享”"),
+        ("USB / 蓝牙网络共享", "手机开网络共享后会自动发现，或用“+ 手动连接手机”输入手机显示的 IP（端口 50007）"),
         ("热点 / 跨网段", "让电脑连手机热点，或手动输入对方显示的 IP"),
         ("蓝牙本身", "系统不允许第三方应用用蓝牙传麦克风音频，请用上面任一方式"),
     ]

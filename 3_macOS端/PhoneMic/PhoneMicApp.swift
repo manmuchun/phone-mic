@@ -75,6 +75,186 @@ import Combine
 /// - 监听 TCP 50007，并通过 Bonjour 以 "Mac-<主机名>" 广播自己（手机首页能看到 Mac 图标）
 /// - 浏览 `_phonemic._tcp`，筛出以 "PhoneMic-" 开头的手机（Mac 首页显示手机图标）
 /// - 手机主动连入时通过 onIncomingConnection 交给会话层（等同于“手机点了 Mac 图标”）
+import Darwin
+
+/// UDP 广播发现（端口 50008）：与 Android / Windows 端一致，解决 mDNS/NSD 在部分机型上收不到的问题。
+final class UdpDiscovery {
+    static let port: UInt16 = 50008
+    private let recvQueue = DispatchQueue(label: "phonemic.mac.udp.recv")
+    private let sendQueue = DispatchQueue(label: "phonemic.mac.udp.send")
+    private var sock: Int32 = -1
+    private var running = false
+    private var peers: [String: (name: String, host: String, port: UInt16)] = [:]
+    private let onPeers: ([PeerDevice]) -> Void
+
+    init(onPeers: @escaping ([PeerDevice]) -> Void) {
+        self.onPeers = onPeers
+    }
+
+    func start() {
+        guard !running else { return }
+        running = true
+        recvQueue.async { [weak self] in
+            self?.receiveLoop()
+        }
+        sendQueue.async { [weak self] in
+            self?.sendLoop()
+        }
+    }
+
+    func stop() {
+        running = false
+        let current = sock
+        sock = -1
+        if current >= 0 {
+            close(current)
+        }
+    }
+
+    // MARK: - 广播
+
+    private func sendLoop() {
+        while running {
+            if sock < 0 {
+                Thread.sleep(forTimeInterval: 0.3)
+                continue
+            }
+            let payload = "PhoneMic|mac|\(PeerDiscovery.myServiceName)|\(PhoneMicProtocol.port)"
+            for target in broadcastTargets() {
+                var addr = sockaddr_in()
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_port = UdpDiscovery.port.bigEndian
+                target.withCString { cstr in
+                    addr.sin_addr.s_addr = inet_addr(cstr)
+                    _ = withUnsafePointer(to: &addr) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            _ = payload.withCString { body in
+                                sendto(sock, body, payload.utf8.count, 0, sa,
+                                       socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
+                        }
+                    }
+                }
+            }
+            Thread.sleep(forTimeInterval: 2.0)
+        }
+    }
+
+    private func broadcastTargets() -> [String] {
+        var targets = ["255.255.255.255"]
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return targets }
+        defer { freeifaddrs(ifaddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let ifa = current.pointee
+            if let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let ip = ipString(sin.sin_addr)
+                let parts = ip.split(separator: ".")
+                if parts.count == 4, !ip.hasPrefix("127.") {
+                    let subnet = "\(parts[0]).\(parts[1]).\(parts[2]).255"
+                    if !targets.contains(subnet) { targets.append(subnet) }
+                }
+            }
+            ptr = ifa.ifa_next
+        }
+        return targets
+    }
+
+    // MARK: - 接收
+
+    private func receiveLoop() {
+        var s = socket(AF_INET, SOCK_DGRAM, 0)
+        guard s >= 0 else { return }
+        var reuse: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &reuse, 4)
+        var broadcast: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_BROADCAST, &broadcast, 4)
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_port = UdpDiscovery.port.bigEndian
+        addr.sin_addr.s_addr = 0
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(s, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard rc == 0 else {
+            close(s)
+            return
+        }
+        sock = s
+
+        while running {
+            var buf = [UInt8](repeating: 0, count: 1024)
+            var from = sockaddr_in()
+            var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let n = withUnsafeMutablePointer(to: &from) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    buf.withUnsafeMutableBytes { raw in
+                        recvfrom(s, raw.baseAddress, buf.count, 0, sa, &fromLen)
+                    }
+                }
+            }
+            guard n > 0 else {
+                if !running { break }
+                continue
+            }
+            let text = String(bytes: buf.prefix(n), encoding: .utf8) ?? ""
+            let parts = text.split(separator: "|", omittingEmptySubsequences: false)
+            guard parts.count >= 4, parts[0] == "PhoneMic", parts[1] == "phone" else { continue }
+            let rawName = String(parts[2]).trimmingCharacters(in: .whitespaces)
+            guard let port = UInt16(String(parts[3])) else { continue }
+            let host = ipString(from.sin_addr)
+            peers[host] = (rawName, host, port)
+            publish()
+        }
+        if sock >= 0 {
+            close(sock)
+            sock = -1
+        }
+    }
+
+    private func publish() {
+        let snapshot = peers
+        let list: [PeerDevice] = snapshot.map { key, info in
+            var display = info.name
+            if display.hasPrefix(PhoneMicProtocol.phonePrefix) {
+                display = String(display.dropFirst(PhoneMicProtocol.phonePrefix.count))
+            }
+            display = display.trimmingCharacters(in: .whitespaces)
+            if display.isEmpty { display = info.host }
+            let nwPort = NWEndpoint.Port(rawValue: info.port) ?? NWEndpoint.Port(rawValue: PhoneMicProtocol.port)!
+            return PeerDevice(
+                id: "udp:" + key,
+                serviceName: info.name,
+                displayName: display,
+                endpoint: .hostPort(host: NWEndpoint.Host(info.host), port: nwPort),
+                interfaceName: "Wi‑Fi"
+            )
+        }.sorted { $0.displayName < $1.displayName }
+        let callback = onPeers
+        DispatchQueue.main.async {
+            callback(list)
+        }
+    }
+
+    private func ipString(_ addr: in_addr) -> String {
+        var a = addr
+        var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        withUnsafePointer(to: &a) { ptr in
+            buffer.withUnsafeMutableBufferPointer { buf in
+                _ = inet_ntop(AF_INET, ptr, buf.baseAddress, socklen_t(INET_ADDRSTRLEN))
+            }
+        }
+        return String(cString: buffer)
+    }
+}
+
 final class PeerDiscovery: ObservableObject {
     @Published private(set) var peers: [PeerDevice] = []
     @Published private(set) var browseError: String?
@@ -86,15 +266,39 @@ final class PeerDiscovery: ObservableObject {
     private let queue = DispatchQueue(label: "phonemic.mac.discovery")
     private var listener: NWListener?
     private var browser: NWBrowser?
+    private var mdnsPeers: [PeerDevice] = []
+    private var udpPeers: [PeerDevice] = []
+    private var udp: UdpDiscovery?
 
     init() {
         startListener()
         startBrowser()
+        startUdp()
     }
 
     deinit {
         listener?.cancel()
         browser?.cancel()
+        udp?.stop()
+    }
+
+    private func startUdp() {
+        let service = UdpDiscovery { [weak self] list in
+            guard let self else { return }
+            self.udpPeers = list
+            self.rebuildPeers()
+        }
+        udp = service
+        service.start()
+    }
+
+    private func rebuildPeers() {
+        var merged = mdnsPeers
+        let names = Set(mdnsPeers.map { $0.displayName.lowercased() })
+        for peer in udpPeers where !names.contains(peer.displayName.lowercased()) {
+            merged.append(peer)
+        }
+        peers = merged.sorted { $0.displayName < $1.displayName }
     }
 
     /// 本机在局域网中的服务名，例如 "Mac-Mac-mini"。
@@ -184,7 +388,8 @@ final class PeerDiscovery: ObservableObject {
             ))
         }
         DispatchQueue.main.async {
-            self.peers = list.sorted { $0.displayName < $1.displayName }
+            self.mdnsPeers = list.sorted { $0.displayName < $1.displayName }
+            self.rebuildPeers()
         }
     }
 }

@@ -3,6 +3,20 @@ import Foundation
 /// 解析 iPhone 发来的音频帧：
 /// `[UInt32 sampleCount][UInt32 sampleRate][UInt32 channels][Int16 LE samples...]`（12 字节头）
 /// 统一输出为 48kHz 单声道 Float32（多声道取平均，采样率不同则线性重采样）。
+extension Data {
+    /// 小端 UInt32（解析音频帧头用）。之前这个扩展在 UsbmuxClient.swift 里，简化版删文件时丢失，导致编译失败。
+    func leUInt32(_ offset: Int) -> UInt32 {
+        guard offset >= 0, offset + 4 <= count else { return 0 }
+        let start = index(startIndex, offsetBy: offset)
+        let end = index(start, offsetBy: 4)
+        var value: UInt32 = 0
+        for (i, byte) in self[start..<end].enumerated() {
+            value |= UInt32(byte) << (8 * i)
+        }
+        return value
+    }
+}
+
 struct AudioFrameParser {
     static let targetRate = 48000.0
 

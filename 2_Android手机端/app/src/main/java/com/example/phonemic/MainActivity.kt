@@ -212,10 +212,12 @@ class MainActivity : Activity() {
 
     private fun circleDrawable(on: Boolean): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
-        gradientType = GradientDrawable.RADIAL
-        gradientRadius = dp(110).toFloat()
-        colors = if (on) intArrayOf(0xFF3B82F6.toInt(), 0xFF1D4ED8.toInt())
-        else intArrayOf(0xFF8FB4F5.toInt(), 0xFF4B82E8.toInt())
+        setGradientType(GradientDrawable.RADIAL_GRADIENT)
+        setGradientRadius(dp(110).toFloat())
+        setColors(
+            if (on) intArrayOf(0xFF3B82F6.toInt(), 0xFF1D4ED8.toInt())
+            else intArrayOf(0xFF8FB4F5.toInt(), 0xFF4B82E8.toInt())
+        )
     }
 
     private fun buildUi() {

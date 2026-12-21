@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 本地开发关闭 App Sandbox：便于访问 /var/run/usbmuxd、IOBluetooth 与 IOKit。
+	     若要分发到 App Store / 开启沙盒，请改为 true 并补充：
+	     com.apple.security.network.client、com.apple.security.network.server、
+	     com.apple.security.device.usb、com.apple.security.device.bluetooth，
+	     usbmuxd 的 Unix socket 还需临时例外（或改用 libusbmuxd + 网络授权）。 -->
+	<key>com.apple.security.app-sandbox</key>
+	<false/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
+</dict>
+</plist>
